@@ -96,7 +96,7 @@ def workspace_version():
                     return line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
-    return "0.1.0"
+    return "0.1.1"
 
 
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>

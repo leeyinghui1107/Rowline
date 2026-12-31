@@ -301,6 +301,9 @@ mod gpu {
 
     impl ApplicationHandler for GpuApp {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.window.is_some() {
+                return;
+            }
             // Restore the settings and the score table before the first frame.
             if let Some(save) = load_save(&mut self.fs) {
                 self.game.load_save(save);
@@ -537,6 +540,7 @@ mod gpu {
                         ElementState::Pressed => rowline_core::input::InputEvent::KeyPressed {
                             key,
                             modifiers: self.mods,
+                            repeat: event.repeat,
                         },
                         ElementState::Released => rowline_core::input::InputEvent::KeyReleased {
                             key,
@@ -556,6 +560,9 @@ mod gpu {
         }
 
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if self.game.take_score_dirty() {
+                store_save(&mut self.fs, &self.game.to_save());
+            }
             if self.game.quit_requested() {
                 event_loop.exit();
                 return;
@@ -605,11 +612,14 @@ mod gpu {
     }
 
     fn translate_key(event: &winit::event::KeyEvent) -> Option<rowline_core::input::Key> {
+        match event.physical_key {
+            PhysicalKey::Code(code) => translate_code(code),
+            _ => None,
+        }
+    }
+
+    fn translate_code(code: KeyCode) -> Option<rowline_core::input::Key> {
         use rowline_core::input::Key;
-        let code = match event.physical_key {
-            PhysicalKey::Code(c) => c,
-            _ => return None,
-        };
         Some(match code {
             KeyCode::KeyA => Key::KeyA,
             KeyCode::KeyB => Key::KeyB,
@@ -648,6 +658,7 @@ mod gpu {
             KeyCode::Digit8 => Key::Digit8,
             KeyCode::Digit9 => Key::Digit9,
             KeyCode::Enter => Key::Enter,
+            KeyCode::NumpadEnter => Key::Enter,
             KeyCode::Escape => Key::Escape,
             KeyCode::Backspace => Key::Backspace,
             KeyCode::Tab => Key::Tab,
@@ -684,6 +695,23 @@ mod gpu {
         // Persist the settings and the scores on the way out.
         store_save(&mut app.fs, &app.game.to_save());
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn numpad_enter_maps_to_the_same_enter_key() {
+            assert_eq!(
+                translate_code(KeyCode::NumpadEnter),
+                Some(rowline_core::input::Key::Enter)
+            );
+            assert_eq!(
+                translate_code(KeyCode::Enter),
+                Some(rowline_core::input::Key::Enter)
+            );
+        }
     }
 }
 

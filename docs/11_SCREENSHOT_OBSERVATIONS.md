@@ -175,6 +175,8 @@
 （`0x402CB1` → `DialogBox(1002)`），不是每次消线都弹。输入并确定后写入
 分数、随后立刻显示总榜（`DialogBox(1001)`）。
 
+> 标题栏 X、Esc 放弃上榜、Enter/Space 确认等属于本重实现自绘弹窗的扩展，不是原作按钮/行为。
+
 ---
 
 ## 5c. 新局的棋盘是**稀疏**的：恰好 5 颗随机球
@@ -364,9 +366,11 @@ Windows 11 200% 缩放、本机窗口边框下客户区正好是 **604×371**—
 |---|---|
 | 选中反馈 | 球体上跳 4 px + 外扩圆环 + 选中框，180 ms（`SELECT_ANIM`） |
 | 换选 | 点击另一个球**切换选中**（不再当作落子失败而取消）；再次点击同一球取消 |
-| 中文输入 | `Ime::Preedit` 记录组合起点；`Ime::Commit` 先截断拼音再写入汉字 |
+| 结束弹窗 | 重实现扩展：标题栏 X 等同确定并继续流程；未进榜确认后直接开始新局 |
+| 中文输入 | `Ime::Preedit` 记录组合起点；组合态下物理键与点击 OK 一律消费（仅 Esc 取消组合）；`Ime::Commit` 先截断拼音再写入汉字（含 ASCII） |
+| 进榜姓名框 | 重实现扩展：确定（Enter/点击 OK）写榜后显示总榜；Esc/点击 X 放弃并直接开始新局（组合态 Esc 只取消组合） |
 | 排行榜按钮 | 两个按钮作为一组居中，宽 120 + 间距 12，保证不越出面板 |
-| 排行榜确定 | 游戏结束后点确定 → 关闭总榜并**开始新的一局** |
+| 结束流程自动新局 | 未进榜确认、进榜姓名确定 → 总榜的 OK/Enter/Esc/X，全部自动开始新的一局；总榜「清除」仅清榜并停留 |
 | 棋盘边框 | 白上/左 + 灰下/右（`FrameStyle::Raised`），软件与 GPU 后端一致 |
 
 ### HiDPI 输入
@@ -399,7 +403,7 @@ logical = (physical - content_rect.origin) / content_scale
 | 8 | **高分榜窗口**（总榜 / 清除 / 确定） | `app::game::scoreboard_overlay` | ✅ 已做 |
 | 9 | **名称输入窗口**（预填「挑战者」/ 确定） | `app::game::name_entry_overlay` | ✅ 已做 |
 | 10 | **关于对话框** | `app::game::about_overlay` | ✅ 已做 |
-| 11 | **游戏结束时**弹出改名框（分数进榜才弹），确定后显示总榜 | `Game::ack_game_over` / `accept_name` | ✅ 已做 |
+| 11 | **游戏结束时**弹出改名框（分数进榜才弹），确定后显示总榜；未进榜确认后直接新局，进榜确定 → 总榜 → 确认/关闭后自动新局 | `Game::confirm_end_notice` / `accept_name` / `start_new_game` | ✅ 已做 |
 | 12 | **新局 = 5 颗随机球** | `RuleModel::initial_balls = 5` | ✅ 已做（Python/C/Rust 同步） |
 | 13 | **棋盘/角色按原公式定位**（`x=(W-328)/2`，`y=(H-376)/2+46`） | `core::layout::Layout` | ✅ 已做（含 C 对照实现，604×371 实机校验） |
 | 14 | **两个角色分列棋盘两侧** | `Layout::left_figure_x` / `right_figure_x` | ✅ 纹章 + 底座已画 |
@@ -414,17 +418,17 @@ logical = (physical - content_rect.origin) / content_scale
 | 20 | **消除动画**：2 × 50 ms 溶解 + 420 ms 胜利立绘 | `app::game::{clear_animation_commands, win_lift}` | ✅ 已做（时序来自 clear5 连拍） |
 | 21 | **棋盘悬停环 + 选中后的最短路预览** | `Game::update_hover` / `hover_commands` | ✅ 已做（重设计增强） |
 | 22 | **移动动画**：逐格滑动 + 路径高亮，动画结束再落子 | `app::game::{MoveAnimation, move_animation_commands}` | ✅ 已做（200% 实机截图验证） |
-| 23 | **名字输入**：白色编辑框、黑字、IME 组合输入、`确定(O)` 可点击 | `app::game::{name_entry_overlay, overlay_click}` + `WindowEvent::Ime` | ✅ 已做（回归测试） |
+| 23 | **名字输入**：白色编辑框、黑字、IME 组合输入（组合态屏蔽物理键与 OK）、`确定(O)`/Enter 入榜、Esc/X 放弃并新局、长度 24 字符且 ≤320 px（后两项为重实现扩展行为） | `app::game::{name_entry_overlay, overlay_click}` + `WindowEvent::Ime` | ✅ 已做（回归测试） |
 | 24 | **选中动画**：球上跳 + 外扩圆环 | `app::game::selection_animation_commands` | ✅ 已做 |
 | 25 | **换选**：点击另一个球切换选中 | `Game::click_at` | ✅ 已做（回归测试） |
 | 26 | **拼音不进入姓名**：`Ime::Preedit` 记起点，提交时截断 | `Game::ime_start` | ✅ 已做（回归测试） |
-| 27 | **排行榜按钮在面板内**；确定后开始新局 | `scoreboard_buttons` / `start_new_game` | ✅ 已做（回归测试） |
+| 27 | **排行榜按钮在面板内**；结束总榜的确定/Enter/Esc/X 自动开始新局（普通总榜仅关闭）；名字省略号与分数右对齐（重实现扩展行为） | `scoreboard_buttons` / `start_new_game` | ✅ 已做（回归测试） |
 | 28 | **窗口与棋盘凸起边框** | `client_frame_commands` / `core::view` | ✅ 已做 |
 | 29 | **自制卡通国王 / 挑战者**：圆身、渐变光影、表情、眨眼、待机浮动、胜利跳；国王戴冠持权杖，挑战者留深色短发、持剑（**不戴王冠/头带**）；金属台阶带高光、阴影与地面反光 | `app::game::one_figure` | ✅ 已做（原创美术，不使用原作像素） |
 | 30 | **原版 vs 复刻对比图** | `tools/win/compare_shots.ps1` → `build/compare_original_vs_rowline.png` | ✅ 已生成 |
 | 31 | **棋盘下边框**：格底板阴影 + 2 px 黑，覆盖窗口浮雕边（原版如此） | `app::game::board_bottom_edge` | ✅ 已做（像素核对） |
 | 32 | **总榜列对齐**：名次/姓名固定左列，分数右对齐单独绘制 | `app::game::scoreboard_overlay` | ✅ 已做（混排中英文不再错位） |
-| 33 | **左侧分数 = 记录分**（榜单最高分，或本局已超越时取本局分）；首次超过记录时国王跳跃 + 左框金边 0.9 s | `Game::king_score` / `record_anim` | ✅ 已做（回归测试） |
+| 33 | **左侧分数 = 榜单最高分**（破纪录过程中保持不变，新局按新纪录重算）；首次超过记录时国王跳跃 + 左框金边 0.9 s | `Game::king_score` / `record_anim` | ✅ 已做（回归测试） |
 | 34 | **对比度**：`下组/颜色` 与总榜空行改为 `#606060`（AA 5.2:1），隔行 `#E4E4E4`，角色加深并加圆角描边 | `theme::Palette::CLASSIC` / `one_figure` | ✅ 已做 |
 | 35 | **发布版无控制台**：`windows_subsystem = "windows"`（release），诊断输出改为不 panic 的 `note!` | `app::main` / `render::canvas` | ✅ 已做（PE Subsystem=GUI，实测无 conhost） |
 | 36 | **棋盘结束在窗口下边框之上**：布局预留 4 px，默认客户区 604×396 | `core::layout::{FRAME_RESERVE, compute_framed}` | ✅ 已做（像素核对：棋盘底 390，边框 393–395） |

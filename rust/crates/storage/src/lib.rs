@@ -81,6 +81,12 @@ impl SaveFormat for TextFormat {
         if !header {
             return Err(SaveError::Decode("missing rowline-save header".into()));
         }
+        if save.version == 0 || save.version > rowline_core::save::SAVE_VERSION {
+            return Err(SaveError::Decode(format!(
+                "unsupported save version {}",
+                save.version
+            )));
+        }
         Ok(save)
     }
 
@@ -296,6 +302,40 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_versions_are_rejected() {
+        assert!(TextFormat.decode(b"rowline-save 0\n").is_err());
+        let future = format!("rowline-save {}\n", rowline_core::save::SAVE_VERSION + 1);
+        assert!(TextFormat.decode(future.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_save_with_bad_values_is_rejected() {
+        assert!(TextFormat
+            .decode(b"rowline-save 1\nscore \"x\" nope\n")
+            .is_err());
+        assert!(TextFormat
+            .decode(b"rowline-save 1\nscore \"bad\\escape\" 1\n")
+            .is_err());
+    }
+
+    #[test]
+    fn escaped_line_breaks_survive_the_text_format() {
+        let f = TextFormat;
+        let mut data = SaveData {
+            version: 1,
+            ..SaveData::default()
+        };
+        data.scores.push(ScoreRecord {
+            name: "a\nb\tc".into(),
+            score: 9,
+        });
+        let bytes = f.encode(&data).unwrap();
+        let back = f.decode(&bytes).unwrap();
+        assert_eq!(back.scores[0].name, "a\nb\tc");
+        assert_eq!(back.scores[0].score, 9);
+    }
+
+    #[test]
     fn a_missing_save_yields_the_defaults() {
         let mut fs = MemoryFileSystem::new();
         let mut store = Store::new(&mut fs);
@@ -307,7 +347,10 @@ mod tests {
     #[test]
     fn a_save_round_trips_through_the_store() {
         let mut fs = MemoryFileSystem::new();
-        let mut data = SaveData::default();
+        let mut data = SaveData {
+            version: rowline_core::save::SAVE_VERSION,
+            ..SaveData::default()
+        };
         data.scores.push(ScoreRecord {
             name: "X".into(),
             score: 7,

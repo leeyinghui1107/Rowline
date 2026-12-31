@@ -1562,7 +1562,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rowline-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rowline-assets",
  "rowline-core",
@@ -1577,32 +1577,32 @@ dependencies = [
 
 [[package]]
 name = "rowline-assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
 ]
 
 [[package]]
 name = "rowline-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "rowline-display"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rowline-core",
 ]
 
 [[package]]
 name = "rowline-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rowline-core",
 ]
 
 [[package]]
 name = "rowline-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "rowline-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rowline-core",
  "rowline-platform",
@@ -1626,14 +1626,14 @@ dependencies = [
 
 [[package]]
 name = "rowline-theme"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rowline-core",
 ]
 
 [[package]]
 name = "rowline-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "rowline-app",

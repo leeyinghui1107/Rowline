@@ -5,7 +5,7 @@
 //! `rowline_core::view`) nor how to read files (that is `rowline-platform`).
 
 use rowline_core::engine::Engine;
-use rowline_core::input::{InputEvent, MouseButton, Point, Size};
+use rowline_core::input::{InputEvent, Key, Modifiers, MouseButton, Point, Size};
 use rowline_core::layout::Layout;
 use rowline_core::render::RenderCmd;
 use rowline_core::state::{GameState, Phase};
@@ -39,6 +39,13 @@ const MOVE_MIN: Duration = Duration::from_millis(180);
 const SELECT_ANIM: Duration = Duration::from_millis(180);
 /// How long the "new record" celebration lasts.
 const RECORD_ANIM: Duration = Duration::from_millis(900);
+
+/// The fixed font size used when estimating text widths.
+const TEXT_ESTIMATE_SIZE: f32 = 16.0;
+/// The maximum number of characters accepted in a player name.
+const NAME_MAX_CHARS: usize = 24;
+/// The display-width budget of the name-entry field, in logical pixels.
+const NAME_WIDTH_BUDGET: f32 = 320.0;
 
 /// A ball gliding along its 4-connected path.
 ///
@@ -83,12 +90,8 @@ pub struct Game {
     pub menu: rowline_core::menu::MenuModel,
     /// The decorative particle system.
     pub effects: rowline_core::effects::EffectSystem,
-    /// `true` when no move is left and the game is over.
-    pub game_over: bool,
-    /// `true` once the end-of-game message has been acknowledged.
-    pub game_over_ack: bool,
     /// The overlay the user is interacting with.
-    pub overlay: Overlay,
+    overlay: Overlay,
     /// The name being typed in the name-entry dialog.
     pub name_input: String,
     /// `true` while the prefilled default name is selected, so the first
@@ -122,6 +125,8 @@ pub struct Game {
     challenger_rise_target: f32,
     /// The drop-to-zero-then-rise played when a new record rescales the board.
     reset_anim: Option<ScaleReset>,
+    /// `true` after the score table changed and has not been saved yet.
+    scores_dirty: bool,
 }
 
 /// A record was set: the scale is recomputed and both figures are reset.
@@ -171,10 +176,14 @@ fn score_to_height(score: u32, record: u32) -> f32 {
 pub enum Overlay {
     /// Nothing is open.
     None,
-    /// The leaderboard (总榜).
-    Scoreboard,
-    /// The name entry (输入你的名字).
+    /// The end-of-game notice (游戏结束).
+    GameOverNotice,
+    /// The name entry (输入你的名字) in the end-of-game flow.
     NameEntry,
+    /// The end-of-game leaderboard (总榜), whose confirmation starts a new round.
+    EndScoreboard,
+    /// The leaderboard (总榜) opened outside the end-of-game flow.
+    Scoreboard,
     /// The about box.
     About,
     /// The in-app command reference.
@@ -203,8 +212,6 @@ impl Game {
             design: DesignSystem::new(),
             menu: rowline_core::menu::MenuModel::new(rowline_core::menu::default_menus()),
             effects: rowline_core::effects::EffectSystem::new(0x5EED),
-            game_over: false,
-            game_over_ack: true,
             overlay: Overlay::None,
             name_input: rowline_core::scoreboard::default_player_name().to_string(),
             name_select_all: false,
@@ -223,6 +230,7 @@ impl Game {
             challenger_rise: 0.0,
             challenger_rise_target: 0.0,
             reset_anim: None,
+            scores_dirty: false,
         }
     }
 
@@ -234,6 +242,19 @@ impl Game {
         self.sheet_scale = scale.max(1);
     }
 
+    /// The overlay the user is interacting with.
+    pub fn overlay(&self) -> Overlay {
+        self.overlay
+    }
+
+    /// `true` while the game is showing one of the end-of-game overlays.
+    pub fn is_game_over(&self) -> bool {
+        matches!(
+            self.overlay,
+            Overlay::GameOverNotice | Overlay::NameEntry | Overlay::EndScoreboard
+        )
+    }
+
     /// The best score in the table.
     pub fn best_score(&self) -> u32 {
         self.scores.first().map(|r| r.score).unwrap_or(0)
@@ -241,13 +262,11 @@ impl Game {
 
     /// The CPU's score -- the HUD's **left** score box (docs/11 section 5b).
     ///
-    /// This is the **record**: the best entry in the high-score table, or
-    /// the current round's score once it beats that record (the original
-    /// shows the record climbing live).
+    /// This is the best entry in the high-score table.  The figure's scale
+    /// base is tracked separately by `king_record` so a newly recorded score
+    /// takes effect when the next round starts.
     pub fn king_score(&self) -> u32 {
-        // The record does not move while the round is played; it changes
-        // only when a new record is recorded.
-        self.best_score().max(self.king_record)
+        self.best_score()
     }
 
     /// The number shown in the left score box.
@@ -279,7 +298,7 @@ impl Game {
 
     /// The human's score -- the HUD's **right** score box.
     pub fn challenger_score(&self) -> u32 {
-        self.engine.score() as u32
+        self.engine.score().max(0) as u32
     }
 
     /// `true` while a move, dissolve, victory lift or particle is running.
@@ -511,19 +530,49 @@ impl Game {
         rowline_core::save::capture(self.settings.clone(), self.scores.clone())
     }
 
+    /// `true` once after the score table changed, then clears the flag.
+    pub fn take_score_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.scores_dirty, false)
+    }
+
     /// Replace the settings and the score table.
     pub fn load_save(&mut self, save: rowline_core::save::SaveData) {
         self.settings = save.settings;
+        let mut scores: Vec<ScoreRecord> = Vec::new();
+        for row in save.scores {
+            if row.score == 0 {
+                continue;
+            }
+            let filtered: String = row.name.chars().filter(|c| !c.is_control()).collect();
+            let trimmed = filtered.trim();
+            let base = if trimmed.is_empty() {
+                rowline_core::scoreboard::default_player_name()
+            } else {
+                trimmed
+            };
+            let mut name = String::new();
+            for ch in base.chars() {
+                append_name_char(&mut name, ch);
+            }
+            scores.push(ScoreRecord {
+                name,
+                score: row.score,
+            });
+        }
+        scores.sort_by_key(|r| std::cmp::Reverse(r.score));
+        scores.truncate(rowline_core::scoreboard::ROWS);
         // An empty table means "nothing was ever recorded", so the default
         // entry is put back -- the original always shows the CPU in the table.
-        self.scores = if save.scores.is_empty() {
+        self.scores = if scores.is_empty() {
             rowline_core::scoreboard::default_table()
         } else {
-            save.scores
+            scores
         };
-        self.king_record = self.scores.iter().map(|r| r.score).max().unwrap_or(0);
+        self.king_record = self.best_score();
         // Start with the figures already at rest.
+        self.reset_anim = None;
         self.finish_figure_animation();
+        self.scores_dirty = false;
     }
 
     /// Snapshot the state for the presentation layers.
@@ -543,34 +592,31 @@ impl Game {
 
     /// Handle one input event.
     pub fn handle_event(&mut self, ev: &InputEvent, layout: Layout) {
-        // The end-of-game message is modal: it must be acknowledged before
-        // anything else happens.  The original then offers the name entry
-        // (and the leaderboard), exactly once.
-        if self.game_over && !self.game_over_ack {
-            let acknowledge = matches!(ev, InputEvent::KeyPressed { .. })
-                || matches!(
-                    ev,
-                    InputEvent::MousePressed {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                );
-            if acknowledge {
-                self.ack_game_over();
+        if matches!(ev, InputEvent::QuitRequested) {
+            self.quit = true;
+            return;
+        }
+        // Alt+F9 is the original's global quit accelerator and must win over
+        // every modal overlay.
+        if let InputEvent::KeyPressed {
+            key: Key::F9,
+            modifiers,
+            ..
+        } = ev
+        {
+            if modifiers.alt {
+                self.quit = true;
                 return;
             }
         }
+        // A held key must not confirm, restart or type repeatedly.
+        if matches!(ev, InputEvent::KeyPressed { repeat: true, .. }) {
+            return;
+        }
         match ev {
-            InputEvent::KeyPressed { key, modifiers } => {
-                // The name entry captures the typing.  While an IME
-                // composition is active the physical keys are pinyin, which
-                // the IME renders itself; they must not also enter the name.
-                if self.overlay == Overlay::NameEntry {
-                    if self.ime_start.is_none() {
-                        self.name_key(*key);
-                    } else if matches!(key, rowline_core::input::Key::Escape) {
-                        self.dismiss_overlay();
-                    }
+            InputEvent::KeyPressed { key, modifiers, .. } => {
+                if self.overlay != Overlay::None {
+                    self.modal_key(*key, *modifiers);
                     return;
                 }
                 // The menu has priority over the game commands.
@@ -578,9 +624,8 @@ impl Game {
                     return;
                 }
                 // The original's Win32 accelerators: Alt+F / Alt+O open the
-                // two menus and Alt+F9 quits.
+                // two menus.
                 if modifiers.alt {
-                    use rowline_core::input::Key;
                     match key {
                         Key::KeyF => {
                             self.open_menu(0);
@@ -588,10 +633,6 @@ impl Game {
                         }
                         Key::KeyO => {
                             self.open_menu(1);
-                            return;
-                        }
-                        Key::F9 => {
-                            self.quit = true;
                             return;
                         }
                         _ => {}
@@ -615,7 +656,9 @@ impl Game {
                 }
             }
             InputEvent::MouseMoved { pos } => {
-                self.menu_hover(*pos);
+                if self.overlay == Overlay::None {
+                    self.menu_hover(*pos);
+                }
                 self.update_hover(*pos, layout);
             }
             InputEvent::ImePreedit { text } => {
@@ -650,19 +693,19 @@ impl Game {
                     self.name_select_all = false;
                     self.ime_start = None;
                     for ch in committed {
-                        if self.name_input.chars().count() < 24 {
-                            self.name_input.push(ch);
-                        }
+                        append_name_char(&mut self.name_input, ch);
                     }
                     return;
                 }
                 // A commit replaces the raw pinyin typed during composition.
                 if let Some(start) = self.ime_start.take() {
-                    self.name_input.truncate(start);
-                    for ch in text.chars().filter(|c| !c.is_control()) {
-                        if self.name_input.chars().count() < 24 {
-                            self.name_input.push(ch);
-                        }
+                    let mut end = start.min(self.name_input.len());
+                    while end > 0 && !self.name_input.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    self.name_input.truncate(end);
+                    for ch in committed {
+                        append_name_char(&mut self.name_input, ch);
                     }
                 } else if !text.is_ascii() {
                     // Some IMEs commit without reporting a preedit.  The
@@ -677,15 +720,48 @@ impl Game {
                     {
                         self.name_input.pop();
                     }
-                    for ch in text.chars().filter(|c| !c.is_control()) {
-                        if self.name_input.chars().count() < 24 {
-                            self.name_input.push(ch);
-                        }
+                    for ch in committed {
+                        append_name_char(&mut self.name_input, ch);
                     }
                 }
             }
-            InputEvent::QuitRequested => self.quit = true,
             _ => {}
+        }
+    }
+
+    /// Route a physical key press to the active modal overlay.
+    fn modal_key(&mut self, key: Key, modifiers: Modifiers) {
+        match self.overlay {
+            Overlay::GameOverNotice => {
+                if matches!(key, Key::Enter | Key::Space) {
+                    self.confirm_end_notice();
+                }
+            }
+            Overlay::NameEntry => {
+                if self.ime_start.is_some() {
+                    if key == Key::Escape {
+                        self.ime_start = None;
+                    }
+                } else {
+                    self.name_key(key, modifiers);
+                }
+            }
+            Overlay::EndScoreboard => {
+                if matches!(key, Key::Enter | Key::Escape) {
+                    self.start_new_game();
+                }
+            }
+            Overlay::Scoreboard => {
+                if matches!(key, Key::Enter | Key::Escape) {
+                    self.dismiss_overlay();
+                }
+            }
+            Overlay::About | Overlay::Help | Overlay::Statistics => {
+                if key == Key::Escape {
+                    self.dismiss_overlay();
+                }
+            }
+            Overlay::None => {}
         }
     }
 
@@ -700,6 +776,7 @@ impl Game {
 
     /// Execute a menu command.
     pub fn run_command(&mut self, cmd: Command) {
+        self.menu.close();
         match cmd {
             Command::NEW_GAME => self.start_new_game(),
             Command::TOGGLE_STATISTICS => self.toggle_overlay(Overlay::Statistics),
@@ -794,9 +871,6 @@ impl Game {
                 if !self.menu.is_closed() {
                     self.menu.close();
                     true
-                } else if self.overlay != Overlay::None {
-                    self.dismiss_overlay();
-                    true
                 } else {
                     false
                 }
@@ -828,8 +902,7 @@ impl Game {
     }
 
     /// Handle a key press while the name entry is open.
-    fn name_key(&mut self, key: rowline_core::input::Key) {
-        use rowline_core::input::Key;
+    fn name_key(&mut self, key: Key, modifiers: Modifiers) {
         match key {
             Key::Enter => self.accept_name(),
             Key::Backspace => {
@@ -841,17 +914,15 @@ impl Game {
                     self.name_input.pop();
                 }
             }
-            Key::Escape => self.dismiss_overlay(),
+            Key::Escape => self.start_new_game(),
             _ => {
                 // Only printable characters are accepted; the name is capped.
-                if let Some(ch) = key_char(key) {
+                if let Some(ch) = key_char(key, modifiers) {
                     if self.name_select_all {
                         self.name_input.clear();
                         self.name_select_all = false;
                     }
-                    if self.name_input.chars().count() < 24 {
-                        self.name_input.push(ch);
-                    }
+                    append_name_char(&mut self.name_input, ch);
                 }
             }
         }
@@ -862,6 +933,9 @@ impl Game {
     /// Public so that the offline screenshot tool can drive the same
     /// two-click interaction as the application.
     pub fn click_at(&mut self, pos: Point, layout: Layout) {
+        if self.overlay != Overlay::None {
+            return;
+        }
         let Some((r, c)) = layout.hit_cell(pos.x as i32, pos.y as i32) else {
             return;
         };
@@ -934,7 +1008,7 @@ impl Game {
         // A new record: the left score box tracks the best score, and the
         // king celebrates the first time the round overtakes it.
         let record = self.best_score();
-        if self.engine.score() as u32 > record && self.record_anim.is_none() {
+        if self.engine.score().max(0) as u32 > record && self.record_anim.is_none() {
             self.record_anim = Some(Instant::now());
         }
         self.phase = if res.group.is_empty() {
@@ -957,8 +1031,7 @@ impl Game {
             self.win_anim = Some(started);
         }
         if !self.engine.has_legal_move() {
-            self.game_over = true;
-            self.game_over_ack = false;
+            self.enter_game_over_notice();
         }
         for cell in &res.group {
             let (gr, gc) = rowline_core::coords(*cell);
@@ -995,74 +1068,112 @@ impl Game {
         self.hovered
     }
 
-    /// Acknowledge the end-of-game message.
-    ///
-    /// This mirrors `0x4032E2`: the original shows `游戏结束!`, and when the
-    /// player dismisses it, `0x402CB1` inserts the score.  If the score makes
-    /// the table, the name entry opens; the leaderboard follows on accept.
-    pub fn ack_game_over(&mut self) {
-        self.game_over_ack = true;
-        let score = self.engine().score() as u32;
-        let sb = rowline_core::scoreboard::Scoreboard::new(self.scores().to_vec());
-        if sb.qualifies(score) {
+    /// Enter the end-of-game notice modal.
+    fn enter_game_over_notice(&mut self) {
+        self.overlay = Overlay::GameOverNotice;
+        self.phase = Phase::GameOver;
+        self.menu.close();
+        self.selected = None;
+        self.path.clear();
+        self.hovered = None;
+        self.move_anim = None;
+        self.select_anim = None;
+        self.name_select_all = false;
+        self.ime_start = None;
+    }
+
+    /// Confirm the end-of-game notice: offer a name or start a new round.
+    fn confirm_end_notice(&mut self) {
+        if self.overlay != Overlay::GameOverNotice {
+            return;
+        }
+        let score = self.engine.score().max(0) as u32;
+        if rowline_core::scoreboard::Scoreboard::new(self.scores.clone()).qualifies(score) {
             self.offer_name_entry();
+        } else {
+            self.start_new_game();
         }
     }
 
-    /// Called when the player makes the table: ask for a name.
+    /// Acknowledge the end-of-game message (public compatibility helper).
+    ///
+    /// Only acts while the end-of-game notice is open; anything else is a
+    /// no-op.  The original shows `游戏结束!`, and when the player dismisses
+    /// it, `0x402CB1` inserts the score.  A qualifying score opens the name
+    /// entry; otherwise a fresh round starts immediately.
+    pub fn ack_game_over(&mut self) {
+        self.confirm_end_notice();
+    }
+
+    /// Enter the end-of-game name entry (public compatibility helper).
+    ///
+    /// Resets the editable name to the default with everything selected and
+    /// clears any IME composition state.
     pub fn offer_name_entry(&mut self) {
         self.overlay = Overlay::NameEntry;
+        self.phase = Phase::GameOver;
         self.name_input = rowline_core::scoreboard::default_player_name().to_string();
         self.name_select_all = true;
+        self.ime_start = None;
     }
 
     /// Accept the typed name and record it, then show the leaderboard.
     ///
-    /// The original writes the row and then shows the table (`0x402D4A`),
-    /// which is why accepting a name lands on the leaderboard.
+    /// Only accepts once while the name entry is open; calling it again from
+    /// the leaderboard is a no-op.  The original writes the row and then
+    /// shows the table (`0x402D4A`), which is why accepting a name lands on
+    /// the end-of-game leaderboard.
     pub fn accept_name(&mut self) {
+        if self.overlay != Overlay::NameEntry {
+            return;
+        }
         self.name_select_all = false;
+        self.ime_start = None;
         let name = self.name_input.trim().to_string();
         let name = if name.is_empty() {
             rowline_core::scoreboard::default_player_name().to_string()
         } else {
             name
         };
-        let score = self.engine().score() as u32;
+        let score = self.engine.score().max(0) as u32;
         // A round worth nothing is not worth a row in the table.
         if score > 0 {
             self.scores.push(ScoreRecord { name, score });
             self.scores.sort_by_key(|r| std::cmp::Reverse(r.score));
             self.scores.truncate(rowline_core::scoreboard::ROWS);
+            self.scores_dirty = true;
         }
-        self.overlay = Overlay::Scoreboard;
+        self.overlay = Overlay::EndScoreboard;
     }
 
-    /// Dismiss the current overlay.
-    pub fn dismiss_overlay(&mut self) {
+    /// Dismiss a non-ending overlay (ordinary leaderboard, about, help,
+    /// statistics).  The end-of-game flow never uses this exit: it always
+    /// goes through `start_new_game`.
+    fn dismiss_overlay(&mut self) {
         self.overlay = Overlay::None;
         self.name_select_all = false;
+        self.ime_start = None;
     }
 
     /// Clear the leaderboard (the 清除 button).
     pub fn clear_scores(&mut self) {
         self.scores = rowline_core::scoreboard::default_table();
+        self.scores_dirty = true;
+        self.king_record = self.best_score();
+        self.reset_anim = None;
+        self.finish_figure_animation();
     }
 
     /// Start a fresh round and reset every interaction state.
     ///
-    /// A round that beat the record first raises the king's record, so the
-    /// new targets make the king climb to the challenger's height while the
-    /// challenger drops back to the floor -- both animate at once.
+    /// A new high score in the table switches the figure scale here, after
+    /// the name has been accepted, so the next round plays the reset
+    /// animation.
     pub fn start_new_game(&mut self) {
-        let score = self.engine.score().max(0) as u32;
-        let new_record = score > self.king_record;
+        let new_record = self.best_score() > self.king_record;
         // The counter starts where it is shown now (the table may already
         // hold the new record if the name was accepted).
         let record_from = self.king_score();
-        if new_record {
-            self.king_record = score;
-        }
         let king_from = self.king_rise;
         let challenger_from = self.challenger_rise;
         self.engine_mut().new_game();
@@ -1070,15 +1181,18 @@ impl Game {
         self.path.clear();
         self.hovered = None;
         self.phase = Phase::Ready;
-        self.game_over = false;
-        self.game_over_ack = true;
         self.overlay = Overlay::None;
+        self.name_input = rowline_core::scoreboard::default_player_name().to_string();
+        self.name_select_all = false;
+        self.ime_start = None;
+        self.menu.close();
+        self.effects.clear();
         self.clear_anim = None;
         self.win_anim = None;
         self.move_anim = None;
         self.select_anim = None;
-        self.ime_start = None;
         self.record_anim = None;
+        self.king_record = self.best_score();
         self.update_figure_targets();
         self.reset_anim = None;
         if new_record {
@@ -1097,36 +1211,50 @@ impl Game {
     /// Handle a click on a modal overlay; `true` when it was consumed.
     ///
     /// The dialogs are drawn by the app, not by the OS, so their buttons need
-    /// explicit hit-testing.  Without this the 确定(O) button in the name
-    /// entry (and the buttons of the leaderboard) were dead.
+    /// explicit hit-testing.  Every click is consumed while a modal is open.
+    /// End-of-game paths confirm, accept, or start a new round; ordinary
+    /// overlays only dismiss or clear.
     fn overlay_click(&mut self, pos: Point, layout: Layout) -> bool {
         match self.overlay {
+            Overlay::GameOverNotice => {
+                let (panel, ok) = game_over_rects(layout);
+                // The title-bar X is equivalent to OK and continues the flow.
+                if close_rect(panel).contains(pos) || ok.contains(pos) {
+                    self.confirm_end_notice();
+                }
+                true
+            }
             Overlay::NameEntry => {
                 let (panel, field, ok) = name_entry_rects(layout);
                 if close_rect(panel).contains(pos) {
-                    self.dismiss_overlay();
+                    self.start_new_game();
                 } else if field.contains(pos) {
                     self.name_select_all = false;
-                } else if ok.contains(pos) {
+                } else if ok.contains(pos) && self.ime_start.is_none() {
                     self.accept_name();
                 }
                 // Modal: never let a click reach the board behind it.
                 true
             }
+            Overlay::EndScoreboard => {
+                let geometry = scoreboard_rects(layout);
+                let (clear, ok) = scoreboard_buttons(geometry);
+                let (panel, _) = geometry;
+                if close_rect(panel).contains(pos) || ok.contains(pos) {
+                    self.start_new_game();
+                } else if clear.contains(pos) {
+                    self.clear_scores();
+                }
+                true
+            }
             Overlay::Scoreboard => {
-                let (clear, ok) = scoreboard_buttons(scoreboard_rects(layout));
-                let (panel, _) = scoreboard_rects(layout);
-                if close_rect(panel).contains(pos) {
+                let geometry = scoreboard_rects(layout);
+                let (clear, ok) = scoreboard_buttons(geometry);
+                let (panel, _) = geometry;
+                if close_rect(panel).contains(pos) || ok.contains(pos) {
                     self.dismiss_overlay();
                 } else if clear.contains(pos) {
                     self.clear_scores();
-                } else if ok.contains(pos) {
-                    self.dismiss_overlay();
-                    // The original starts a fresh round once the table is
-                    // acknowledged at the end of a game.
-                    if self.game_over {
-                        self.start_new_game();
-                    }
                 }
                 true
             }
@@ -1158,10 +1286,14 @@ impl Game {
     /// Show or hide the end-of-game dialog.
     ///
     /// The game sets this itself when no move is left; the offline
-    /// screenshot tool uses it to render the dialog.
+    /// screenshot tool uses it to render the dialog.  Hiding it starts a
+    /// fresh round, so it can never leave a full board behind a Ready phase.
     pub fn set_game_over(&mut self, over: bool) {
-        self.game_over = over;
-        self.game_over_ack = !over;
+        if over {
+            self.enter_game_over_notice();
+        } else {
+            self.start_new_game();
+        }
     }
 }
 
@@ -1205,18 +1337,15 @@ pub fn frame(game: &Game, layout: Layout) -> Vec<RenderCmd> {
         });
     }
 
-    // ---- the end-of-game dialog ----------------------------------------
-    if game.game_over && !game.game_over_ack {
-        cmds.push(scrim(game, layout));
-        cmds.extend(game_over_dialog(game, layout));
-    }
-
     // ---- the modal overlays -------------------------------------------
     if game.overlay != Overlay::None {
         cmds.push(scrim(game, layout));
     }
     match game.overlay {
-        Overlay::Scoreboard => cmds.extend(scoreboard_overlay(game, layout)),
+        Overlay::GameOverNotice => cmds.extend(game_over_dialog(game, layout)),
+        Overlay::Scoreboard | Overlay::EndScoreboard => {
+            cmds.extend(scoreboard_overlay(game, layout))
+        }
         Overlay::NameEntry => cmds.extend(name_entry_overlay(game, layout)),
         Overlay::About => cmds.extend(about_overlay(game, layout)),
         Overlay::Help => cmds.extend(help_overlay(game, layout)),
@@ -1370,11 +1499,7 @@ fn selection_animation_commands(game: &Game, layout: Layout) -> Vec<RenderCmd> {
 
 /// The hover ring under the pointer, when the board is interactive.
 fn hover_commands(game: &Game, layout: Layout) -> Vec<RenderCmd> {
-    if game.overlay != Overlay::None
-        || game.move_anim.is_some()
-        || (game.game_over && !game.game_over_ack)
-        || !game.menu.is_closed()
-    {
+    if game.overlay != Overlay::None || game.move_anim.is_some() || !game.menu.is_closed() {
         return Vec::new();
     }
     let Some(cell) = game.hovered else {
@@ -1474,9 +1599,11 @@ fn help_overlay(game: &Game, layout: Layout) -> Vec<RenderCmd> {
 }
 
 /// The character a key produces, if it is a printable one.
-fn key_char(key: rowline_core::input::Key) -> Option<char> {
-    use rowline_core::input::Key;
-    Some(match key {
+fn key_char(key: Key, modifiers: Modifiers) -> Option<char> {
+    if modifiers.control || modifiers.alt || modifiers.logo {
+        return None;
+    }
+    let ch = match key {
         Key::KeyA => 'a',
         Key::KeyB => 'b',
         Key::KeyC => 'c',
@@ -1515,6 +1642,22 @@ fn key_char(key: rowline_core::input::Key) -> Option<char> {
         Key::Digit9 => '9',
         Key::Space => ' ',
         _ => return None,
+    };
+    if !modifiers.shift {
+        return Some(ch);
+    }
+    Some(match key {
+        Key::Digit0 => ')',
+        Key::Digit1 => '!',
+        Key::Digit2 => '@',
+        Key::Digit3 => '#',
+        Key::Digit4 => '$',
+        Key::Digit5 => '%',
+        Key::Digit6 => '^',
+        Key::Digit7 => '&',
+        Key::Digit8 => '*',
+        Key::Digit9 => '(',
+        _ => ch.to_ascii_uppercase(),
     })
 }
 
@@ -1917,21 +2060,28 @@ fn stats_panel(game: &Game, layout: Layout) -> Vec<RenderCmd> {
     cmds
 }
 
+/// Geometry of the end-of-game dialog: the card and its 120x36 OK button.
+fn game_over_rects(layout: Layout) -> (rowline_core::render::Rect, rowline_core::render::Rect) {
+    let panel = dialog_rect(layout, 320.0, 168.0);
+    let ok = rowline_core::render::Rect::new(
+        panel.x + (panel.width - 120.0) * 0.5,
+        panel.y + panel.height - 52.0,
+        120.0,
+        36.0,
+    );
+    (panel, ok)
+}
+
 /// Draw the end-of-game dialog, the equivalent of the original's
 /// `游戏结束!` message box (docs/11 section 5).
+///
+/// The title-bar X is drawn by `dialog_chrome`; for this dialog it is
+/// equivalent to OK and continues the end-of-game flow.
 fn game_over_dialog(game: &Game, layout: Layout) -> Vec<RenderCmd> {
     let mut cmds = Vec::new();
     let ds = &game.design;
     let p = &ds.palette;
-
-    let w = 320.0_f32.min(layout.client_w as f32 - 32.0).max(200.0);
-    let h = 168.0;
-    let rect = rowline_core::render::Rect::new(
-        ((layout.client_w as f32 - w) * 0.5).max(8.0),
-        ((layout.client_h as f32 - h) * 0.5).max(8.0),
-        w,
-        h,
-    );
+    let (rect, btn) = game_over_rects(layout);
     cmds.extend(dialog_chrome(
         game,
         rect,
@@ -1962,19 +2112,13 @@ fn game_over_dialog(game: &Game, layout: Layout) -> Vec<RenderCmd> {
         color: p.text_primary.into(),
     });
     cmds.push(RenderCmd::Text {
-        text: "\u{67e5}\u{770b}\u{9ad8}\u{5206}\u{699c}\u{ff0c}\u{6216}\u{5f00}\u{59cb}\u{65b0}\u{6e38}\u{620f}".to_string(),
+        text: "\u{786e}\u{8ba4}\u{540e}\u{8fdb}\u{5165}\u{9ad8}\u{5206}\u{699c}\u{6216}\u{5f00}\u{59cb}\u{65b0}\u{6e38}\u{620f}".to_string(),
         at: rowline_core::input::Point::new(rect.x + 80.0, rect.y + 86.0),
         size: ds.text_size(rowline_theme::TextRole::Caption) as u16,
         color: p.text_secondary.into(),
     });
 
     // The OK button.
-    let btn = rowline_core::render::Rect::new(
-        rect.x + (rect.width - 120.0) * 0.5,
-        rect.y + rect.height - 52.0,
-        120.0,
-        36.0,
-    );
     cmds.push(RenderCmd::RoundedRect {
         rect: btn,
         radius: ds.radius(rowline_theme::Radius::Sm),
@@ -2794,6 +2938,7 @@ fn scoreboard_overlay(game: &Game, layout: Layout) -> Vec<RenderCmd> {
     let top = rect.y + DIALOG_TITLE_H + 4.0;
     let row_size = ds.text_size(rowline_theme::TextRole::Body) as u16;
     let alt = rowline_core::render::Color::rgb(0xE4, 0xE4, 0xE4);
+    let name_x = rect.x + 16.0;
     for (i, row) in sb.rows().iter().enumerate() {
         let y = top + i as f32 * row_h;
         if i % 2 == 1 {
@@ -2813,18 +2958,20 @@ fn scoreboard_overlay(game: &Game, layout: Layout) -> Vec<RenderCmd> {
         } else {
             p.text_primary.into()
         };
+        let score = row.score.to_string();
+        let score_w = estimate_text_width(&score, TEXT_ESTIMATE_SIZE);
+        let score_x = rect.x + rect.width - 20.0 - score_w;
+        let name_available = (score_x - 12.0 - name_x).max(0.0);
+        let label = truncate_with_ellipsis(&format!("{}. {}", row.rank, row.name), name_available);
         cmds.push(RenderCmd::Text {
-            text: format!("{}. {}", row.rank, row.name),
-            at: rowline_core::input::Point::new(rect.x + 16.0, y),
+            text: label,
+            at: rowline_core::input::Point::new(name_x, y),
             size: row_size,
             color: colour,
         });
-        let score = row.score.to_string();
-        // Digits at this size are about eight logical pixels wide.
-        let score_w = 8.0 * score.chars().count() as f32;
         cmds.push(RenderCmd::Text {
             text: score,
-            at: rowline_core::input::Point::new(rect.x + rect.width - 20.0 - score_w, y),
+            at: rowline_core::input::Point::new(score_x, y),
             size: row_size,
             color: colour,
         });
@@ -2873,6 +3020,43 @@ fn estimate_text_width(text: &str, size: f32) -> f32 {
         .sum()
 }
 
+/// Append one character to a player name if it stays within both limits.
+fn append_name_char(target: &mut String, ch: char) -> bool {
+    if target.chars().count() >= NAME_MAX_CHARS {
+        return false;
+    }
+    let mut candidate = target.clone();
+    candidate.push(ch);
+    if estimate_text_width(&candidate, TEXT_ESTIMATE_SIZE) > NAME_WIDTH_BUDGET {
+        return false;
+    }
+    target.push(ch);
+    true
+}
+
+/// Shorten `text` to `max_width`, reserving the width of the ellipsis first.
+fn truncate_with_ellipsis(text: &str, max_width: f32) -> String {
+    if estimate_text_width(text, TEXT_ESTIMATE_SIZE) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis_width = estimate_text_width("\u{2026}", TEXT_ESTIMATE_SIZE);
+    if max_width < ellipsis_width {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        candidate.push('\u{2026}');
+        if estimate_text_width(&candidate, TEXT_ESTIMATE_SIZE) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('\u{2026}');
+    out
+}
+
 /// Draw the name entry dialog (输入你的名字).
 fn name_entry_overlay(game: &Game, layout: Layout) -> Vec<RenderCmd> {
     let mut cmds = Vec::new();
@@ -2909,7 +3093,7 @@ fn name_entry_overlay(game: &Game, layout: Layout) -> Vec<RenderCmd> {
     });
     let body_size = ds.text_size(rowline_theme::TextRole::Body) as u16;
     let text_x = field.x + 8.0;
-    let text_width = estimate_text_width(&game.name_input, body_size as f32);
+    let text_width = estimate_text_width(&game.name_input, TEXT_ESTIMATE_SIZE);
     if game.name_select_all {
         // The default name is selected: show a highlight so the user can
         // replace or delete it with one keystroke.
@@ -3092,6 +3276,111 @@ pub fn minimum_client_size() -> Size {
 mod tests {
     use super::*;
 
+    fn test_layout() -> Layout {
+        Layout::compute_framed(
+            604,
+            396,
+            rowline_core::layout::MENU_BAR_H,
+            rowline_core::layout::FRAME_RESERVE,
+        )
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers, repeat: bool) -> InputEvent {
+        InputEvent::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+        }
+    }
+
+    fn press_with(g: &mut Game, layout: Layout, key: Key, modifiers: Modifiers) {
+        g.handle_event(&key_event(key, modifiers, false), layout);
+    }
+
+    fn press(g: &mut Game, layout: Layout, key: Key) {
+        press_with(g, layout, key, Modifiers::default());
+    }
+
+    fn click(g: &mut Game, layout: Layout, pos: Point) {
+        g.handle_event(
+            &InputEvent::MousePressed {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            layout,
+        );
+    }
+
+    fn click_center(g: &mut Game, layout: Layout, rect: rowline_core::render::Rect) {
+        click(
+            g,
+            layout,
+            Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5),
+        );
+    }
+
+    fn text_input(g: &mut Game, layout: Layout, text: &str) {
+        g.handle_event(
+            &InputEvent::TextInput {
+                text: text.to_string(),
+            },
+            layout,
+        );
+    }
+
+    fn preedit(g: &mut Game, layout: Layout, text: &str) {
+        g.handle_event(
+            &InputEvent::ImePreedit {
+                text: text.to_string(),
+            },
+            layout,
+        );
+    }
+
+    fn ball_count(g: &Game) -> usize {
+        g.engine()
+            .board()
+            .cells()
+            .iter()
+            .filter(|&&c| c != 0)
+            .count()
+    }
+
+    fn assert_fresh_round(g: &Game) {
+        assert_eq!(g.overlay, Overlay::None);
+        assert!(!g.is_game_over());
+        assert_eq!(g.phase, Phase::Ready);
+        assert_eq!(ball_count(g), 5, "a new round should have started");
+        assert_eq!(g.engine().score(), 0);
+        assert!(g.selected.is_none());
+        assert!(g.hovered.is_none());
+        assert!(g.path.is_empty());
+        assert!(g.ime_start.is_none());
+        assert!(g.menu.is_closed());
+        assert_eq!(
+            g.name_input,
+            rowline_core::scoreboard::default_player_name()
+        );
+        assert!(!g.name_select_all);
+        assert!(g.clear_anim.is_none());
+        assert!(g.win_anim.is_none());
+        assert!(g.move_anim.is_none());
+        assert!(g.select_anim.is_none());
+        assert!(g.record_anim.is_none());
+        assert!(g.reset_anim.is_none());
+        assert!(g.effects.particles().is_empty());
+    }
+
+    fn reach_end_scoreboard(g: &mut Game, layout: Layout, score: i64) {
+        g.engine_mut().set_score(score);
+        g.set_game_over(true);
+        press(g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        press(g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+    }
+
     #[test]
     fn new_game_resets_the_selection() {
         let mut g = Game::new(1, RuleModel::default());
@@ -3114,31 +3403,17 @@ mod tests {
         g.run_command(Command::HELP);
         assert_eq!(g.overlay, Overlay::Help);
         let (_panel, button) = help_rects(layout);
-        g.overlay_click(
-            Point::new(
-                button.x + button.width * 0.5,
-                button.y + button.height * 0.5,
-            ),
-            layout,
-        );
+        click_center(&mut g, layout, button);
         assert_eq!(g.overlay, Overlay::None);
 
         g.run_command(Command::ABOUT);
         let (panel, _) = about_rects(layout);
-        let close = close_rect(panel);
-        g.overlay_click(
-            Point::new(close.x + close.width * 0.5, close.y + close.height * 0.5),
-            layout,
-        );
+        click_center(&mut g, layout, close_rect(panel));
         assert_eq!(g.overlay, Overlay::None);
 
         g.run_command(Command::TOGGLE_STATISTICS);
         let (panel, _) = stats_rects(layout);
-        let close = close_rect(panel);
-        g.overlay_click(
-            Point::new(close.x + close.width * 0.5, close.y + close.height * 0.5),
-            layout,
-        );
+        click_center(&mut g, layout, close_rect(panel));
         assert_eq!(g.overlay, Overlay::None);
     }
 
@@ -3266,79 +3541,36 @@ mod tests {
 
     #[test]
     fn pinyin_typed_during_a_composition_is_replaced_by_the_commit() {
-        use rowline_core::input::{InputEvent, Key, Modifiers};
-
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.offer_name_entry();
 
-        // The IME reports the composition, then the physical keys deliver
-        // the pinyin letters.
-        g.handle_event(
-            &InputEvent::ImePreedit {
-                text: "jian".to_string(),
-            },
-            layout,
-        );
+        // The IME reports the composition, then physical keys deliver the
+        // pinyin letters.  They belong to the IME, not to the name field.
+        preedit(&mut g, layout, "jian");
         for key in [Key::KeyJ, Key::KeyI, Key::KeyA, Key::KeyN] {
-            g.handle_event(
-                &InputEvent::KeyPressed {
-                    key,
-                    modifiers: Modifiers::default(),
-                },
-                layout,
-            );
+            press(&mut g, layout, key);
         }
-        // The commit replaces the raw pinyin with the characters.
-        g.handle_event(
-            &InputEvent::TextInput {
-                text: "剑客".to_string(),
-            },
-            layout,
-        );
-        g.handle_event(
-            &InputEvent::ImePreedit {
-                text: String::new(),
-            },
-            layout,
-        );
+        assert_eq!(g.name_input, "");
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        // The commit replaces the composition with the characters.
+        text_input(&mut g, layout, "剑客");
+        preedit(&mut g, layout, "");
         // The selected default was replaced, not appended to.
         assert_eq!(g.name_input, "剑客");
+        assert!(g.ime_start.is_none());
     }
 
     #[test]
     fn a_commit_without_a_preedit_also_drops_the_pinyin() {
-        use rowline_core::input::{InputEvent, Key, Modifiers};
-
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.offer_name_entry();
         for key in [Key::KeyL, Key::KeyI, Key::KeyN] {
-            g.handle_event(
-                &InputEvent::KeyPressed {
-                    key,
-                    modifiers: Modifiers::default(),
-                },
-                layout,
-            );
+            press(&mut g, layout, key);
         }
         assert!(g.name_input.ends_with("lin"));
-        g.handle_event(
-            &InputEvent::TextInput {
-                text: "林".to_string(),
-            },
-            layout,
-        );
+        text_input(&mut g, layout, "林");
         assert!(g.name_input.ends_with("林"), "got {:?}", g.name_input);
         assert!(!g.name_input.contains("lin"));
     }
@@ -3362,43 +3594,13 @@ mod tests {
 
     #[test]
     fn acknowledging_the_leaderboard_starts_a_new_round() {
-        use rowline_core::input::{InputEvent, Modifiers, MouseButton};
-
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
-        g.set_game_over(true);
-        // The dialog has already been acknowledged; the table is open.
-        g.game_over_ack = true;
+        reach_end_scoreboard(&mut g, layout, 42);
         let (panel, row_h) = scoreboard_rects(layout);
         let (_clear, ok) = scoreboard_buttons((panel, row_h));
-        g.overlay = Overlay::Scoreboard;
-        let before = g.engine().step();
-        g.handle_event(
-            &InputEvent::MousePressed {
-                pos: Point::new(ok.x + 4.0, ok.y + 4.0),
-                button: MouseButton::Left,
-                modifiers: Modifiers::default(),
-            },
-            layout,
-        );
-        let _ = before;
-        assert_eq!(g.overlay, Overlay::None);
-        assert!(!g.game_over);
-        assert_eq!(g.phase, Phase::Ready);
-        // A fresh round puts exactly five balls back on the board.
-        let balls = g
-            .engine()
-            .board()
-            .cells()
-            .iter()
-            .filter(|&&c| c != 0)
-            .count();
-        assert_eq!(balls, 5, "a new round should have started");
+        click_center(&mut g, layout, ok);
+        assert_fresh_round(&g);
     }
 
     #[test]
@@ -3435,72 +3637,45 @@ mod tests {
 
     #[test]
     fn a_qualifying_game_over_accepts_a_typed_and_clicked_name() {
-        use rowline_core::input::{InputEvent, Key, Modifiers};
-
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.engine_mut().set_score(42);
         g.set_game_over(true);
 
         // Dismissing the game-over dialog opens the name entry because the
         // score beats the empty rows.
-        g.handle_event(
-            &InputEvent::KeyPressed {
-                key: Key::Enter,
-                modifiers: Modifiers::default(),
-            },
-            layout,
-        );
+        press(&mut g, layout, Key::Enter);
         assert_eq!(g.overlay, Overlay::NameEntry);
 
         // Latin typing goes through the physical keys.
         for key in [Key::KeyX, Key::KeyY] {
-            g.handle_event(
-                &InputEvent::KeyPressed {
-                    key,
-                    modifiers: Modifiers::default(),
-                },
-                layout,
-            );
+            press(&mut g, layout, key);
         }
         assert!(g.name_input.ends_with("xy"));
 
         // The 确定(O) button is a drawn control and must accept a click.
         let (_panel, _field, ok) = name_entry_rects(layout);
-        g.handle_event(
-            &InputEvent::MousePressed {
-                pos: Point::new(ok.x + 4.0, ok.y + 4.0),
-                button: MouseButton::Left,
-                modifiers: Modifiers::default(),
-            },
-            layout,
-        );
-        assert_eq!(g.overlay, Overlay::Scoreboard);
+        click_center(&mut g, layout, ok);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
         assert!(g
             .scores
             .iter()
             .any(|r| r.name.ends_with("xy") && r.score == 42));
+        // Accepting a second time must not add a duplicate row.
+        let rows = g.scores().len();
+        g.accept_name();
+        assert_eq!(g.scores().len(), rows);
     }
 
     #[test]
     fn the_name_field_is_white_with_black_text() {
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         let field_colour = rowline_core::render::Color::WHITE;
         let text_colour = rowline_core::render::Color::BLACK;
         g.offer_name_entry();
         // Clear the selected default so the caret/black-text state is drawn.
-        g.name_key(rowline_core::input::Key::Backspace);
+        press(&mut g, layout, Key::Backspace);
         let cmds = frame(&g, layout);
         let (_panel, field, _ok) = name_entry_rects(layout);
         assert!(
@@ -3523,12 +3698,7 @@ mod tests {
 
     #[test]
     fn the_name_entry_shows_a_selection_then_a_caret() {
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.offer_name_entry();
         let (_panel, field, _ok) = name_entry_rects(layout);
@@ -3543,7 +3713,7 @@ mod tests {
             "the default name must be shown as selected"
         );
 
-        g.name_key(rowline_core::input::Key::Backspace);
+        press(&mut g, layout, Key::Backspace);
         let cleared = frame(&g, layout);
         assert!(
             cleared.iter().any(|c| matches!(
@@ -3556,37 +3726,19 @@ mod tests {
 
     #[test]
     fn ime_text_is_appended_to_the_name_entry() {
-        use rowline_core::input::InputEvent;
-
-        let layout = Layout::compute_framed(
-            604,
-            396,
-            rowline_core::layout::MENU_BAR_H,
-            rowline_core::layout::FRAME_RESERVE,
-        );
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.offer_name_entry();
-        g.handle_event(
-            &InputEvent::TextInput {
-                text: "张三".to_string(),
-            },
-            layout,
-        );
+        text_input(&mut g, layout, "张三");
         assert!(g.name_input.ends_with("张三"));
         // Pure ASCII is handled by the physical keys; accepting it here too
         // would duplicate every Latin character.
-        g.handle_event(
-            &InputEvent::TextInput {
-                text: "abc".to_string(),
-            },
-            layout,
-        );
+        text_input(&mut g, layout, "abc");
         assert!(!g.name_input.ends_with("abc"));
     }
 
     #[test]
     fn the_original_accelerators_work() {
-        use rowline_core::input::{InputEvent, Key, Modifiers};
         let layout = Layout::compute(604, 371);
         let alt = Modifiers {
             alt: true,
@@ -3595,35 +3747,17 @@ mod tests {
 
         // Alt+F9 quits, as in the original's 文件 · 退出.
         let mut g = Game::new(7, RuleModel::default());
-        g.handle_event(
-            &InputEvent::KeyPressed {
-                key: Key::F9,
-                modifiers: alt,
-            },
-            layout,
-        );
+        press_with(&mut g, layout, Key::F9, alt);
         assert!(g.quit_requested());
 
         // H is the original's mnemonic for 显示高分榜.
         let mut g = Game::new(7, RuleModel::default());
-        g.handle_event(
-            &InputEvent::KeyPressed {
-                key: Key::KeyH,
-                modifiers: Modifiers::default(),
-            },
-            layout,
-        );
+        press(&mut g, layout, Key::KeyH);
         assert_eq!(g.overlay, Overlay::Scoreboard);
 
         // Alt+O opens 选项.
         let mut g = Game::new(7, RuleModel::default());
-        g.handle_event(
-            &InputEvent::KeyPressed {
-                key: Key::KeyO,
-                modifiers: alt,
-            },
-            layout,
-        );
+        press_with(&mut g, layout, Key::KeyO, alt);
         assert_eq!(g.menu.open, Some(1));
     }
 
@@ -3793,6 +3927,7 @@ mod tests {
 
     #[test]
     fn the_name_entry_starts_with_the_originals_default_name() {
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.engine_mut().set_score(120);
         g.offer_name_entry();
@@ -3800,14 +3935,14 @@ mod tests {
         assert_eq!(g.name_input, "挑战者");
         assert!(g.name_select_all);
         // The default is selected: the first character replaces it.
-        g.name_key(rowline_core::input::Key::KeyA);
+        press(&mut g, layout, Key::KeyA);
         assert_eq!(g.name_input, "a");
         assert!(!g.name_select_all);
-        g.name_key(rowline_core::input::Key::Backspace);
+        press(&mut g, layout, Key::Backspace);
         assert_eq!(g.name_input, "");
         g.accept_name();
         // The original shows the leaderboard right after the name is entered.
-        assert_eq!(g.overlay, Overlay::Scoreboard);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
         // The new record joins the CPU's default entry.
         assert_eq!(g.scores().len(), 2);
         assert_eq!(g.scores()[0].name, "挑战者");
@@ -3823,24 +3958,30 @@ mod tests {
         // A qualifying score does not open the name entry mid-game.
         assert_eq!(g.overlay, Overlay::None);
         assert_eq!(g.scores().len(), 1);
+        g.accept_name();
+        assert_eq!(g.scores().len(), 1);
 
         g.set_game_over(true);
         // The message is modal until acknowledged.
-        assert!(g.game_over && !g.game_over_ack);
+        assert_eq!(g.overlay, Overlay::GameOverNotice);
+        assert!(g.is_game_over());
+        assert_eq!(g.phase, Phase::GameOver);
         g.ack_game_over();
         assert_eq!(g.overlay, Overlay::NameEntry);
         g.accept_name();
-        assert_eq!(g.overlay, Overlay::Scoreboard);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
         assert_eq!(g.scores().len(), 2);
     }
 
     #[test]
     fn a_losing_score_does_not_open_the_name_entry() {
+        let layout = test_layout();
         let mut g = Game::new(7, RuleModel::default());
         g.engine_mut().set_score(0);
         g.set_game_over(true);
-        g.ack_game_over();
-        assert_eq!(g.overlay, Overlay::None);
+        press(&mut g, layout, Key::Enter);
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), 1);
     }
 
     #[test]
@@ -3908,8 +4049,14 @@ mod tests {
         // Under the old scale the challenger is capped at the full column.
         assert!((challenger_before - 150.0).abs() < 0.5);
 
-        // The record is set and a new game starts: both figures drop, then
-        // the king climbs to the new scale's record height (2/3 column).
+        // The score is recorded first; the new scale only switches when the
+        // next round starts.
+        g.offer_name_entry();
+        g.accept_name();
+        assert_eq!(g.king_score(), 160);
+        assert_eq!(g.scores()[0].score, 160);
+        // The figure scale base waits for the next round.
+        assert_eq!(g.king_record, 100);
         g.start_new_game();
         assert!(g.reset_anim.is_some(), "the reset animation must start");
         g.tick(0.0, layout);
@@ -3981,5 +4128,1018 @@ mod tests {
         assert!(!g.quit_requested());
         g.run_command(Command::EXIT);
         assert!(g.quit_requested());
+    }
+
+    fn board_cells(g: &Game) -> Vec<u8> {
+        g.engine().board().cells().to_vec()
+    }
+
+    fn end_scoreboard(g: &mut Game, score: i64) {
+        let layout = test_layout();
+        reach_end_scoreboard(g, layout, score);
+    }
+
+    #[test]
+    fn the_real_end_of_game_path_enters_the_notice() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        {
+            let b = g.engine_mut().board_mut();
+            b.cells_mut().fill(1);
+        }
+        assert!(!g.engine().has_legal_move());
+        let res = rowline_core::MoveResult {
+            status: Some(rowline_core::MoveStatus::Moved),
+            group: Vec::new(),
+            ..Default::default()
+        };
+        g.apply_move_result(res, 1, layout);
+        assert_eq!(g.overlay, Overlay::GameOverNotice);
+        assert!(g.is_game_over());
+        assert_eq!(g.phase, Phase::GameOver);
+        assert!(g.menu.is_closed());
+        assert!(g.selected.is_none());
+        assert!(g.path.is_empty());
+        assert!(g.hovered.is_none());
+        let cmds = frame(&g, layout);
+        let texts: Vec<&str> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                RenderCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"游戏结束"));
+        assert!(texts.contains(&"确定"));
+    }
+
+    fn confirm_notice_with(g: &mut Game, layout: Layout, how: usize) {
+        g.engine_mut().set_score(0);
+        g.set_game_over(true);
+        let (panel, ok) = game_over_rects(layout);
+        match how {
+            0 => click_center(g, layout, ok),
+            1 => click_center(g, layout, close_rect(panel)),
+            2 => press(g, layout, Key::Enter),
+            _ => press(g, layout, Key::Space),
+        }
+    }
+
+    #[test]
+    fn a_non_qualifying_notice_starts_a_new_round_every_way() {
+        let layout = test_layout();
+        for how in 0..4 {
+            let mut g = Game::new(7, RuleModel::default());
+            confirm_notice_with(&mut g, layout, how);
+            assert_fresh_round(&g);
+            assert_eq!(g.scores().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_full_leaderboard_below_the_last_row_still_starts_a_new_round() {
+        let layout = test_layout();
+        for how in 0..4 {
+            let mut g = Game::new(7, RuleModel::default());
+            let rows = (0..rowline_core::scoreboard::ROWS)
+                .map(|i| ScoreRecord {
+                    name: format!("P{i:02}"),
+                    score: 200 - i as u32,
+                })
+                .collect();
+            g.load_save(rowline_core::save::SaveData {
+                version: rowline_core::save::SAVE_VERSION,
+                scores: rows,
+                settings: Settings::default(),
+            });
+            assert_eq!(g.best_score(), 200);
+            // Equal to the last row is not enough: insertion needs strictly more.
+            g.engine_mut().set_score(185);
+            g.set_game_over(true);
+            let (panel, ok) = game_over_rects(layout);
+            match how {
+                0 => click_center(&mut g, layout, ok),
+                1 => click_center(&mut g, layout, close_rect(panel)),
+                2 => press(&mut g, layout, Key::Enter),
+                _ => press(&mut g, layout, Key::Space),
+            }
+            assert_fresh_round(&g);
+            assert_eq!(g.scores().len(), rowline_core::scoreboard::ROWS);
+        }
+    }
+
+    #[test]
+    fn set_game_over_false_also_starts_a_new_round() {
+        let mut g = Game::new(7, RuleModel::default());
+        {
+            let b = g.engine_mut().board_mut();
+            b.cells_mut().fill(2);
+        }
+        g.engine_mut().set_score(75);
+        g.set_game_over(true);
+        g.set_game_over(false);
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), 1);
+    }
+
+    #[test]
+    fn a_qualifying_notice_records_once_then_the_leaderboard_enter_starts_a_new_round() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        assert_eq!(g.phase, Phase::GameOver);
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+        assert_eq!(g.scores().len(), 2);
+        assert!(g
+            .scores()
+            .iter()
+            .any(|r| r.name == "挑战者" && r.score == 42));
+        let rows = g.scores().len();
+        g.accept_name();
+        assert_eq!(g.scores().len(), rows);
+        press(&mut g, layout, Key::Enter);
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), 2);
+    }
+
+    #[test]
+    fn a_qualifying_score_can_be_recorded_with_the_keyboard_only() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        press(&mut g, layout, Key::Backspace);
+        press(&mut g, layout, Key::KeyA);
+        press(&mut g, layout, Key::KeyB);
+        assert_eq!(g.name_input, "ab");
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+        assert!(g.scores().iter().any(|r| r.name == "ab" && r.score == 42));
+        let rows = g.scores().len();
+        press(&mut g, layout, Key::Enter);
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), rows);
+    }
+
+    #[test]
+    fn cancelling_the_name_entry_returns_to_a_new_round_without_recording() {
+        let layout = test_layout();
+        for how in 0..2 {
+            let mut g = Game::new(7, RuleModel::default());
+            g.engine_mut().set_score(42);
+            g.set_game_over(true);
+            press(&mut g, layout, Key::Enter);
+            assert_eq!(g.overlay, Overlay::NameEntry);
+            if how == 0 {
+                press(&mut g, layout, Key::Escape);
+            } else {
+                let (panel, _field, _ok) = name_entry_rects(layout);
+                click_center(&mut g, layout, close_rect(panel));
+            }
+            assert_fresh_round(&g);
+            assert_eq!(g.scores().len(), 1);
+        }
+    }
+
+    #[test]
+    fn escape_during_ime_composition_only_cancels_the_composition() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        preedit(&mut g, layout, "jian");
+        assert!(g.ime_start.is_some());
+        assert_eq!(g.name_input, "");
+        press(&mut g, layout, Key::Escape);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        assert!(g.ime_start.is_none());
+        assert_eq!(g.name_input, "");
+        assert_eq!(g.scores().len(), 1);
+        // A second Escape now abandons the name entry and starts a new round.
+        press(&mut g, layout, Key::Escape);
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), 1);
+    }
+
+    #[test]
+    fn clicking_close_during_ime_composition_abandons_and_starts_a_new_round() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        preedit(&mut g, layout, "jian");
+        assert!(g.ime_start.is_some());
+        let (panel, _field, _ok) = name_entry_rects(layout);
+        click_center(&mut g, layout, close_rect(panel));
+        assert_fresh_round(&g);
+        assert_eq!(g.scores().len(), 1);
+    }
+
+    #[test]
+    fn every_end_leaderboard_close_path_starts_a_new_round() {
+        let layout = test_layout();
+        for how in 0..4 {
+            let mut g = Game::new(7, RuleModel::default());
+            end_scoreboard(&mut g, 42);
+            let (panel, row_h) = scoreboard_rects(layout);
+            let (_clear, ok) = scoreboard_buttons((panel, row_h));
+            match how {
+                0 => click_center(&mut g, layout, ok),
+                1 => press(&mut g, layout, Key::Enter),
+                2 => press(&mut g, layout, Key::Escape),
+                _ => click_center(&mut g, layout, close_rect(panel)),
+            }
+            assert_fresh_round(&g);
+        }
+    }
+
+    #[test]
+    fn clearing_the_end_leaderboard_stays_open_and_resets_the_record() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        end_scoreboard(&mut g, 160);
+        assert_eq!(g.king_score(), 160);
+        assert_eq!(g.king_record, 100);
+        let (panel, row_h) = scoreboard_rects(layout);
+        let (clear, ok) = scoreboard_buttons((panel, row_h));
+        click_center(&mut g, layout, clear);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+        let defaults = rowline_core::scoreboard::default_table();
+        assert_eq!(g.scores(), defaults.as_slice());
+        assert_eq!(g.king_score(), 100);
+        assert_eq!(g.king_record, 100);
+        assert_eq!(g.displayed_king_score(), 100);
+        assert!(g.reset_anim.is_none());
+        let (king, challenger) = g.figure_heights();
+        assert!((king - score_to_height(100, 100)).abs() < 0.01);
+        assert!((challenger - score_to_height(160, 100)).abs() < 0.01);
+        click_center(&mut g, layout, ok);
+        assert_fresh_round(&g);
+    }
+
+    #[test]
+    fn the_ordinary_leaderboard_close_keys_leave_the_round_alone() {
+        let layout = test_layout();
+        for how in 0..4 {
+            let mut g = Game::new(7, RuleModel::default());
+            let cells = board_cells(&g);
+            let score = g.engine().score();
+            let phase = g.phase;
+            let rows = g.scores().len();
+            press(&mut g, layout, Key::KeyH);
+            assert_eq!(g.overlay, Overlay::Scoreboard);
+            let (panel, row_h) = scoreboard_rects(layout);
+            let (_clear, ok) = scoreboard_buttons((panel, row_h));
+            match how {
+                0 => click_center(&mut g, layout, ok),
+                1 => press(&mut g, layout, Key::Enter),
+                2 => press(&mut g, layout, Key::Escape),
+                _ => click_center(&mut g, layout, close_rect(panel)),
+            }
+            assert_eq!(g.overlay, Overlay::None);
+            assert_eq!(board_cells(&g), cells);
+            assert_eq!(g.engine().score(), score);
+            assert_eq!(g.phase, phase);
+            assert_eq!(g.scores().len(), rows);
+        }
+    }
+
+    #[test]
+    fn clearing_the_ordinary_leaderboard_only_clears_the_table() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        let cells = board_cells(&g);
+        g.run_command(Command::SHOW_HIGH_SCORES);
+        let (panel, row_h) = scoreboard_rects(layout);
+        let (clear, _ok) = scoreboard_buttons((panel, row_h));
+        click_center(&mut g, layout, clear);
+        assert_eq!(g.overlay, Overlay::Scoreboard);
+        let defaults = rowline_core::scoreboard::default_table();
+        assert_eq!(g.scores(), defaults.as_slice());
+        assert_eq!(g.engine().score(), 42);
+        assert_eq!(board_cells(&g), cells);
+        press(&mut g, layout, Key::Escape);
+        assert_eq!(g.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn the_other_dialogs_close_by_escape_button_and_outside_click() {
+        let layout = test_layout();
+        for kind in 0..3 {
+            let open = |g: &mut Game| match kind {
+                0 => g.run_command(Command::ABOUT),
+                1 => g.run_command(Command::HELP),
+                _ => g.run_command(Command::TOGGLE_STATISTICS),
+            };
+            let expected = match kind {
+                0 => Overlay::About,
+                1 => Overlay::Help,
+                _ => Overlay::Statistics,
+            };
+            let button = || match kind {
+                0 => about_rects(layout).1,
+                1 => help_rects(layout).1,
+                _ => stats_rects(layout).1,
+            };
+
+            let mut g = Game::new(7, RuleModel::default());
+            open(&mut g);
+            press(&mut g, layout, Key::Enter);
+            assert_eq!(g.overlay, expected, "Enter must be ignored");
+
+            let mut g = Game::new(7, RuleModel::default());
+            open(&mut g);
+            press(&mut g, layout, Key::Escape);
+            assert_eq!(g.overlay, Overlay::None);
+
+            let mut g = Game::new(7, RuleModel::default());
+            open(&mut g);
+            let rect = button();
+            click_center(&mut g, layout, rect);
+            assert_eq!(g.overlay, Overlay::None);
+
+            let mut g = Game::new(7, RuleModel::default());
+            open(&mut g);
+            click(&mut g, layout, Point::new(1.0, 1.0));
+            assert_eq!(g.overlay, Overlay::None);
+        }
+    }
+
+    fn overlay_state(g: &mut Game, layout: Layout, kind: usize) -> Overlay {
+        match kind {
+            0 => {
+                g.set_game_over(true);
+                Overlay::GameOverNotice
+            }
+            1 => {
+                g.run_command(Command::SHOW_HIGH_SCORES);
+                Overlay::Scoreboard
+            }
+            2 => {
+                reach_end_scoreboard(g, layout, 42);
+                Overlay::EndScoreboard
+            }
+            3 => {
+                g.run_command(Command::ABOUT);
+                Overlay::About
+            }
+            4 => {
+                g.run_command(Command::HELP);
+                Overlay::Help
+            }
+            _ => {
+                g.run_command(Command::TOGGLE_STATISTICS);
+                Overlay::Statistics
+            }
+        }
+    }
+
+    #[test]
+    fn modal_overlays_block_shortcuts_and_alt_f9_still_quits() {
+        let layout = test_layout();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for kind in 0..6 {
+            let mut g = Game::new(7, RuleModel::default());
+            let expected = overlay_state(&mut g, layout, kind);
+            let cells = board_cells(&g);
+            let score = g.engine().score();
+            let phase = g.phase;
+            let rows = g.scores().len();
+            let keys = [
+                (Key::F4, Modifiers::default()),
+                (Key::F5, Modifiers::default()),
+                (Key::F1, Modifiers::default()),
+                (Key::F10, Modifiers::default()),
+                (Key::KeyH, Modifiers::default()),
+                (Key::KeyF, alt),
+                (Key::KeyO, alt),
+            ];
+            for (key, modifiers) in keys {
+                press_with(&mut g, layout, key, modifiers);
+                assert_eq!(g.overlay, expected, "kind {kind} key {key:?}");
+                assert_eq!(board_cells(&g), cells);
+                assert_eq!(g.engine().score(), score);
+                assert_eq!(g.phase, phase);
+                assert!(g.menu.is_closed());
+                assert_eq!(g.scores().len(), rows);
+            }
+            press_with(&mut g, layout, Key::F9, alt);
+            assert!(g.quit_requested());
+        }
+    }
+
+    #[test]
+    fn name_entry_blocks_shortcuts_but_accepts_h_while_not_composing() {
+        let layout = test_layout();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        let cells = board_cells(&g);
+        let rows = g.scores().len();
+        let default_name = g.name_input.clone();
+        for (key, modifiers) in [
+            (Key::F4, Modifiers::default()),
+            (Key::F5, Modifiers::default()),
+            (Key::F1, Modifiers::default()),
+            (Key::F10, Modifiers::default()),
+            (Key::KeyF, alt),
+            (Key::KeyO, alt),
+        ] {
+            press_with(&mut g, layout, key, modifiers);
+            assert_eq!(g.overlay, Overlay::NameEntry);
+            assert_eq!(g.name_input, default_name);
+            assert_eq!(board_cells(&g), cells);
+            assert_eq!(g.engine().score(), 42);
+            assert_eq!(g.scores().len(), rows);
+            assert!(g.menu.is_closed());
+        }
+        // H is an ordinary printable character here, not a shortcut.
+        press(&mut g, layout, Key::KeyH);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        assert_eq!(g.name_input, "h");
+        assert_eq!(board_cells(&g), cells);
+        assert_eq!(g.engine().score(), 42);
+        assert_eq!(g.scores().len(), rows);
+        press_with(&mut g, layout, Key::F9, alt);
+        assert!(g.quit_requested());
+    }
+
+    #[test]
+    fn notice_clicks_only_hit_the_buttons_and_never_penetrate_the_board() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        {
+            let b = g.engine_mut().board_mut();
+            b.cells_mut().fill(0);
+            b.set(0, 0, 1);
+        }
+        g.engine_mut().set_score(0);
+        g.set_game_over(true);
+        let (panel, _ok) = game_over_rects(layout);
+        let misses = [
+            Point::new(panel.x + 12.0, panel.y + 12.0),
+            Point::new(panel.x + 12.0, panel.y + panel.height - 12.0),
+            cell_centre(layout, 0, 0),
+            Point::new(30.0, 10.0),
+        ];
+        for pos in misses {
+            click(&mut g, layout, pos);
+            assert_eq!(g.overlay, Overlay::GameOverNotice);
+            assert_eq!(g.phase, Phase::GameOver);
+            assert!(g.selected.is_none());
+            assert!(g.path.is_empty());
+            assert_eq!(g.scores().len(), 1);
+        }
+        for how in 0..2 {
+            let mut g = Game::new(7, RuleModel::default());
+            g.set_game_over(true);
+            let (panel, ok) = game_over_rects(layout);
+            if how == 0 {
+                click_center(&mut g, layout, ok);
+            } else {
+                click_center(&mut g, layout, close_rect(panel));
+            }
+            assert_fresh_round(&g);
+        }
+    }
+
+    #[test]
+    fn every_end_state_blocks_board_clicks_and_hover() {
+        let layout = test_layout();
+        let build = || {
+            let mut g = Game::new(7, RuleModel::default());
+            {
+                let b = g.engine_mut().board_mut();
+                b.cells_mut().fill(0);
+                b.set(0, 0, 1);
+            }
+            g
+        };
+        let mut notice = build();
+        notice.set_game_over(true);
+        let mut name_entry = build();
+        name_entry.engine_mut().set_score(42);
+        name_entry.set_game_over(true);
+        press(&mut name_entry, layout, Key::Enter);
+        let mut end_board = build();
+        end_board.engine_mut().set_score(42);
+        end_board.set_game_over(true);
+        press(&mut end_board, layout, Key::Enter);
+        press(&mut end_board, layout, Key::Enter);
+        let states = [&mut notice, &mut name_entry, &mut end_board];
+        for g in states {
+            let expected = g.overlay;
+            assert!(g.is_game_over());
+            assert_eq!(g.phase, Phase::GameOver);
+            let rows = g.scores().len();
+            click(g, layout, cell_centre(layout, 0, 0));
+            assert_eq!(g.overlay, expected);
+            assert_eq!(g.phase, Phase::GameOver);
+            assert!(g.selected.is_none());
+            assert!(g.path.is_empty());
+            assert_eq!(g.scores().len(), rows);
+            g.handle_event(
+                &InputEvent::MouseMoved {
+                    pos: cell_centre(layout, 2, 2),
+                },
+                layout,
+            );
+            assert!(g.hovered().is_none());
+            assert!(g.path.is_empty());
+            assert!(hover_commands(g, layout).is_empty());
+        }
+    }
+
+    #[test]
+    fn game_over_flag_and_phase_agree_with_the_end_overlays() {
+        let layout = test_layout();
+        let g = Game::new(7, RuleModel::default());
+        assert!(!g.is_game_over());
+        assert_eq!(g.phase, Phase::Ready);
+        for command in [
+            Command::ABOUT,
+            Command::HELP,
+            Command::TOGGLE_STATISTICS,
+            Command::SHOW_HIGH_SCORES,
+        ] {
+            let mut g = Game::new(7, RuleModel::default());
+            g.engine_mut().set_score(42);
+            g.run_command(command);
+            assert!(!g.is_game_over());
+            assert_eq!(g.phase, Phase::Ready);
+        }
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        assert!(g.is_game_over());
+        assert_eq!(g.phase, Phase::GameOver);
+        assert!(matches!(g.overlay, Overlay::GameOverNotice));
+        press(&mut g, layout, Key::Enter);
+        assert!(g.is_game_over());
+        assert_eq!(g.phase, Phase::GameOver);
+        assert!(matches!(g.overlay, Overlay::NameEntry));
+        press(&mut g, layout, Key::Enter);
+        assert!(g.is_game_over());
+        assert_eq!(g.phase, Phase::GameOver);
+        assert!(matches!(g.overlay, Overlay::EndScoreboard));
+        press(&mut g, layout, Key::Enter);
+        assert!(!g.is_game_over());
+        assert_eq!(g.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn clicking_the_name_field_only_clears_the_selection() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.offer_name_entry();
+        assert!(g.name_select_all);
+        let (_panel, field, _ok) = name_entry_rects(layout);
+        click_center(&mut g, layout, field);
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        assert!(!g.name_select_all);
+        assert_eq!(
+            g.name_input,
+            rowline_core::scoreboard::default_player_name()
+        );
+    }
+
+    #[test]
+    fn f4_mid_round_does_not_create_a_ghost_record() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(160);
+        let before = g.scores().to_vec();
+        press(&mut g, layout, Key::F4);
+        assert_eq!(g.scores(), before.as_slice());
+        assert_eq!(g.king_score(), 100);
+        assert_eq!(g.king_record, 100);
+        assert!(g.reset_anim.is_none());
+        assert_fresh_round(&g);
+    }
+
+    #[test]
+    fn clear_scores_resets_the_record_and_snaps_the_figures() {
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(160);
+        g.offer_name_entry();
+        g.accept_name();
+        assert_eq!(g.king_score(), 160);
+        assert_eq!(g.king_record, 100);
+        g.clear_scores();
+        let defaults = rowline_core::scoreboard::default_table();
+        assert_eq!(g.scores(), defaults.as_slice());
+        assert_eq!(g.king_score(), 100);
+        assert_eq!(g.king_record, 100);
+        assert_eq!(g.displayed_king_score(), 100);
+        assert!(g.reset_anim.is_none());
+        let (king, challenger) = g.figure_heights();
+        assert!((king - score_to_height(100, 100)).abs() < 0.01);
+        assert!((challenger - score_to_height(160, 100)).abs() < 0.01);
+    }
+
+    #[test]
+    fn cancelling_the_name_entry_then_f4_leaves_no_ghost_record() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(160);
+        g.offer_name_entry();
+        press(&mut g, layout, Key::Escape);
+        assert_eq!(g.scores().len(), 1);
+        assert_eq!(g.king_score(), 100);
+        assert_eq!(g.king_record, 100);
+        press(&mut g, layout, Key::F4);
+        assert_eq!(g.scores().len(), 1);
+        assert_eq!(g.king_score(), 100);
+        assert_eq!(g.king_record, 100);
+        assert!(g.reset_anim.is_none());
+        assert_fresh_round(&g);
+    }
+
+    #[test]
+    fn shift_and_control_modifiers_shape_name_characters() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.offer_name_entry();
+        press(&mut g, layout, Key::Backspace);
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        press_with(&mut g, layout, Key::KeyA, shift);
+        press(&mut g, layout, Key::KeyA);
+        press_with(&mut g, layout, Key::Digit1, shift);
+        press_with(&mut g, layout, Key::Digit2, shift);
+        press(&mut g, layout, Key::Space);
+        assert_eq!(g.name_input, "Aa!@ ");
+        for (key, ch) in [
+            (Key::Digit1, '!'),
+            (Key::Digit2, '@'),
+            (Key::Digit3, '#'),
+            (Key::Digit4, '$'),
+            (Key::Digit5, '%'),
+            (Key::Digit6, '^'),
+            (Key::Digit7, '&'),
+            (Key::Digit8, '*'),
+            (Key::Digit9, '('),
+            (Key::Digit0, ')'),
+        ] {
+            assert_eq!(key_char(key, shift), Some(ch));
+        }
+        for modifiers in [
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Modifiers {
+                logo: true,
+                ..Default::default()
+            },
+        ] {
+            press_with(&mut g, layout, Key::KeyV, modifiers);
+            assert_eq!(g.name_input, "Aa!@ ");
+        }
+    }
+
+    #[test]
+    fn held_key_repeats_are_ignored_in_every_state() {
+        let layout = test_layout();
+        // Notice: Enter and Space repeats do not confirm.
+        let mut g = Game::new(7, RuleModel::default());
+        g.set_game_over(true);
+        g.handle_event(&key_event(Key::Enter, Modifiers::default(), true), layout);
+        g.handle_event(&key_event(Key::Space, Modifiers::default(), true), layout);
+        assert_eq!(g.overlay, Overlay::GameOverNotice);
+
+        // Name entry: repeated characters and Enter do nothing.
+        let mut g = Game::new(7, RuleModel::default());
+        g.offer_name_entry();
+        press(&mut g, layout, Key::Backspace);
+        g.handle_event(&key_event(Key::KeyA, Modifiers::default(), true), layout);
+        g.handle_event(&key_event(Key::Enter, Modifiers::default(), true), layout);
+        assert_eq!(g.name_input, "");
+        assert_eq!(g.overlay, Overlay::NameEntry);
+
+        // End leaderboard: Enter repeat does not start a new round.
+        let mut g = Game::new(7, RuleModel::default());
+        end_scoreboard(&mut g, 42);
+        g.handle_event(&key_event(Key::Enter, Modifiers::default(), true), layout);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+
+        // Gameplay: F4 repeat does not reset the round.
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(50);
+        let cells = board_cells(&g);
+        g.handle_event(&key_event(Key::F4, Modifiers::default(), true), layout);
+        assert_eq!(g.engine().score(), 50);
+        assert_eq!(board_cells(&g), cells);
+    }
+
+    #[test]
+    fn ime_composition_swallows_physical_keys_and_ok_click_until_commit() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        preedit(&mut g, layout, "jian");
+        assert!(g.ime_start.is_some());
+        assert_eq!(g.name_input, "");
+        let rows = g.scores().len();
+        let (_panel, _field, ok) = name_entry_rects(layout);
+        let assert_swallowed = |g: &Game, what: &str| {
+            assert_eq!(g.overlay, Overlay::NameEntry, "{what}");
+            assert!(g.ime_start.is_some(), "{what}");
+            assert_eq!(g.name_input, "", "{what}");
+            assert_eq!(g.scores().len(), rows, "{what}");
+        };
+        press(&mut g, layout, Key::Enter);
+        assert_swallowed(&g, "Enter");
+        press(&mut g, layout, Key::Backspace);
+        assert_swallowed(&g, "Backspace");
+        press(&mut g, layout, Key::KeyA);
+        assert_swallowed(&g, "KeyA");
+        press(&mut g, layout, Key::KeyH);
+        assert_swallowed(&g, "KeyH");
+        click_center(&mut g, layout, ok);
+        assert_swallowed(&g, "OK click");
+        // The commit replaces the composition, including ASCII characters.
+        text_input(&mut g, layout, "剑ke");
+        assert_eq!(g.name_input, "剑ke");
+        assert!(g.ime_start.is_none());
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        assert_eq!(g.scores().len(), rows);
+        press(&mut g, layout, Key::Enter);
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+        assert_eq!(g.scores().len(), rows + 1);
+        assert!(g.scores().iter().any(|r| r.name == "剑ke" && r.score == 42));
+        g.accept_name();
+        assert_eq!(g.scores().len(), rows + 1);
+    }
+
+    #[test]
+    fn reopening_name_entry_after_cancelling_a_composition_has_no_stale_state() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(42);
+        g.set_game_over(true);
+        press(&mut g, layout, Key::Enter);
+        preedit(&mut g, layout, "jian");
+        assert!(g.ime_start.is_some());
+        let (panel, _field, _ok) = name_entry_rects(layout);
+        click_center(&mut g, layout, close_rect(panel));
+        assert_fresh_round(&g);
+        g.engine_mut().set_score(42);
+        g.offer_name_entry();
+        assert!(g.ime_start.is_none());
+        press(&mut g, layout, Key::Backspace);
+        press(&mut g, layout, Key::KeyA);
+        press(&mut g, layout, Key::KeyB);
+        assert_eq!(g.name_input, "ab");
+        assert_eq!(g.overlay, Overlay::NameEntry);
+        // accept_name clears a composition flag too when called directly.
+        preedit(&mut g, layout, "jian");
+        assert!(g.ime_start.is_some());
+        g.accept_name();
+        assert_eq!(g.overlay, Overlay::EndScoreboard);
+        assert!(g.ime_start.is_none());
+    }
+
+    #[test]
+    fn name_length_limits_respect_both_character_count_and_pixel_width() {
+        let mut chinese = String::new();
+        for _ in 0..25 {
+            append_name_char(&mut chinese, '汉');
+        }
+        assert_eq!(chinese.chars().count(), 20);
+        assert!(estimate_text_width(&chinese, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+
+        let mut ascii = String::new();
+        for _ in 0..30 {
+            append_name_char(&mut ascii, 'A');
+        }
+        assert_eq!(ascii.chars().count(), NAME_MAX_CHARS);
+        assert!(estimate_text_width(&ascii, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+
+        let mut mixed = String::new();
+        for _ in 0..19 {
+            assert!(append_name_char(&mut mixed, '汉'));
+        }
+        assert!(append_name_char(&mut mixed, 'a'));
+        assert!(!append_name_char(&mut mixed, 'b'));
+        assert_eq!(mixed.chars().count(), 20);
+        assert!(estimate_text_width(&mixed, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.offer_name_entry();
+        text_input(&mut g, layout, &"汉".repeat(25));
+        assert_eq!(g.name_input.chars().count(), 20);
+        assert!(estimate_text_width(&g.name_input, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+        let cmds = frame(&g, layout);
+        let name_cmd = cmds.iter().find_map(|c| match c {
+            RenderCmd::Text { text, .. } if text == &g.name_input => Some(text),
+            _ => None,
+        });
+        let rendered = name_cmd.expect("the name must be drawn");
+        assert!(estimate_text_width(rendered, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+    }
+
+    #[test]
+    fn leaderboard_names_are_ellipsized_and_scores_are_right_aligned() {
+        let layout = test_layout();
+        let mut g = Game::new(7, RuleModel::default());
+        g.scores = vec![
+            ScoreRecord {
+                name: "汉".repeat(20),
+                score: 123456,
+            },
+            ScoreRecord {
+                name: "张三李四王五赵六钱七孙八AbCdEfGhIjKlMnO".into(),
+                score: 987,
+            },
+            ScoreRecord {
+                name: "国王汉".into(),
+                score: 654,
+            },
+        ];
+        g.run_command(Command::SHOW_HIGH_SCORES);
+        let cmds = frame(&g, layout);
+        let (rect, _row_h) = scoreboard_rects(layout);
+        let name_x = rect.x + 16.0;
+        let sb = rowline_core::scoreboard::Scoreboard::new(g.scores().to_vec());
+        let texts: Vec<(&str, f32, f32)> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                RenderCmd::Text { text, at, .. } => Some((text.as_str(), at.x, at.y)),
+                _ => None,
+            })
+            .collect();
+        let mut ellipsis_rows = 0;
+        for row in sb.rows().iter().take(3) {
+            let prefix = format!("{}. ", row.rank);
+            let label = texts
+                .iter()
+                .find(|(text, _, _)| text.starts_with(&prefix))
+                .expect("the label must be drawn");
+            assert!((label.1 - name_x).abs() < 0.01);
+            let score_str = row.score.to_string();
+            let score = texts
+                .iter()
+                .find(|(text, _, y)| *text == score_str && (*y - label.2).abs() < 0.01)
+                .expect("the score must be drawn");
+            let score_w = estimate_text_width(&score_str, TEXT_ESTIMATE_SIZE);
+            assert!((score.1 - (rect.x + rect.width - 20.0 - score_w)).abs() < 0.01);
+            let label_w = estimate_text_width(label.0, TEXT_ESTIMATE_SIZE);
+            assert!(
+                label_w + 12.0 <= score.1 - name_x + 0.01,
+                "row {} label {label:?} is too wide",
+                row.rank
+            );
+            if label.0.ends_with('\u{2026}') {
+                ellipsis_rows += 1;
+            }
+        }
+        assert_eq!(
+            ellipsis_rows, 2,
+            "both the long pure-CJK and mixed names must end with an ellipsis"
+        );
+    }
+
+    #[test]
+    fn load_save_cleans_sorts_and_truncates_the_table_without_touching_the_input() {
+        let mut rows = vec![
+            ScoreRecord {
+                name: "   ".into(),
+                score: 0,
+            },
+            ScoreRecord {
+                name: "  \u{0001}  ".into(),
+                score: 700,
+            },
+            ScoreRecord {
+                name: "\u{0002}王\u{0003}五  ".into(),
+                score: 800,
+            },
+            ScoreRecord {
+                name: "汉".repeat(40),
+                score: 900,
+            },
+        ];
+        for i in 0..18 {
+            rows.push(ScoreRecord {
+                name: format!("P{i:02}"),
+                score: 100 + i as u32,
+            });
+        }
+        let save = rowline_core::save::SaveData {
+            version: rowline_core::save::SAVE_VERSION,
+            scores: rows,
+            settings: Settings::default(),
+        };
+        let mut g = Game::new(7, RuleModel::default());
+        g.engine_mut().set_score(160);
+        g.offer_name_entry();
+        g.accept_name();
+        g.start_new_game();
+        assert!(g.reset_anim.is_some());
+        g.name_input = "keep me".into();
+        g.load_save(save);
+        assert_eq!(g.name_input, "keep me");
+        assert_eq!(g.scores().len(), rowline_core::scoreboard::ROWS);
+        assert_eq!(g.scores()[0].score, 900);
+        assert_eq!(g.scores()[0].name, "汉".repeat(20));
+        assert!(g.scores()[0].name.len() <= 60);
+        assert!(estimate_text_width(&g.scores()[0].name, TEXT_ESTIMATE_SIZE) <= NAME_WIDTH_BUDGET);
+        assert_eq!(g.scores()[1].name, "王五");
+        assert_eq!(g.scores()[1].score, 800);
+        assert_eq!(
+            g.scores()[2].name,
+            rowline_core::scoreboard::default_player_name()
+        );
+        assert_eq!(g.scores()[2].score, 700);
+        assert_eq!(g.scores()[15].score, 105);
+        assert!(g.scores().iter().all(|r| r.score > 0));
+        assert!(g.scores().windows(2).all(|w| w[0].score >= w[1].score));
+        assert_eq!(g.king_record, g.best_score());
+        assert_eq!(g.king_record, 900);
+        assert!(g.reset_anim.is_none());
+        let (king, challenger) = g.figure_heights();
+        assert!((king - score_to_height(900, 900)).abs() < 0.01);
+        assert!((challenger - score_to_height(g.engine().score().max(0) as u32, 900)).abs() < 0.01);
+        assert!(!g.scores_dirty);
+        assert!(!g.take_score_dirty());
+    }
+
+    #[test]
+    fn load_save_restores_the_default_table_when_nothing_is_valid() {
+        let save = rowline_core::save::SaveData {
+            version: rowline_core::save::SAVE_VERSION,
+            scores: vec![
+                ScoreRecord {
+                    name: String::new(),
+                    score: 0,
+                },
+                ScoreRecord {
+                    name: "X".into(),
+                    score: 0,
+                },
+            ],
+            settings: Settings::default(),
+        };
+        let mut g = Game::new(7, RuleModel::default());
+        g.name_input = "keep".into();
+        g.load_save(save);
+        let defaults = rowline_core::scoreboard::default_table();
+        assert_eq!(g.scores(), defaults.as_slice());
+        assert_eq!(g.king_record, 100);
+        assert_eq!(g.king_score(), 100);
+        assert!(g.reset_anim.is_none());
+        assert_eq!(g.name_input, "keep");
+        let (king, challenger) = g.figure_heights();
+        assert!((king - score_to_height(100, 100)).abs() < 0.01);
+        assert!(challenger.abs() < 0.01);
+        assert!(!g.take_score_dirty());
+    }
+
+    #[test]
+    fn the_score_dirty_flag_tracks_record_writes_and_clears() {
+        let mut g = Game::new(7, RuleModel::default());
+        assert!(!g.take_score_dirty());
+        g.engine_mut().set_score(42);
+        g.offer_name_entry();
+        g.accept_name();
+        assert!(g.take_score_dirty());
+        assert!(!g.take_score_dirty());
+        // A repeated accept is blocked by the overlay check and stays clean.
+        g.accept_name();
+        assert!(!g.take_score_dirty());
+        g.clear_scores();
+        assert!(g.take_score_dirty());
+        assert!(!g.take_score_dirty());
+        g.clear_scores();
+        g.load_save(rowline_core::save::SaveData::default());
+        assert!(!g.take_score_dirty());
     }
 }

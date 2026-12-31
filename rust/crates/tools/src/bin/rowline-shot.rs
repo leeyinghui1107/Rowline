@@ -140,6 +140,8 @@ fn main() {
         Scenario::AfterRecord => {
             game.engine_mut().set_score(160);
             game.finish_figure_animation();
+            game.offer_name_entry();
+            game.accept_name();
             game.start_new_game();
             // The still frame shows both animations finished.
             game.finish_figure_animation();

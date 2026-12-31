@@ -101,7 +101,11 @@ impl Modifiers {
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// A key was pressed.
-    KeyPressed { key: Key, modifiers: Modifiers },
+    KeyPressed {
+        key: Key,
+        modifiers: Modifiers,
+        repeat: bool,
+    },
     /// A key was released.
     KeyReleased { key: Key, modifiers: Modifiers },
     /// A mouse button was pressed.

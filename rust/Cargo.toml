@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # The actual floor of the dependency graph (image 0.25 -> moxcms ->
 # ordered-float 5.5 requires 1.90; wgpu 30 requires 1.87).  Keep this in sync

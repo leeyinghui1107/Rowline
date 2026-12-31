@@ -42,11 +42,11 @@
 | `core` | 棋盘 · 规则 · RNG · 布局 · 引擎 · 输入 · 渲染指令 · 视图 · 状态 · 存档 · 菜单 · 特效 | **零依赖** | 68 |
 | `display` | 视口计算 · 素材变体选择 | core | 11 |
 | `theme` | Classic 色板 · 8pt 栅格 · 字阶 · WCAG 对比度断言 | core | 11 |
-| `storage` | 文本存档（save.txt） · 文件存储 · 原作榜单导入 | core · platform | 7 |
+| `storage` | 文本存档（save.txt） · 文件存储 · 原作榜单导入 | core · platform | 10 |
 | `platform` | 窗口事件 · 时钟 · 文件系统抽象 | core | 1 |
 | `render` | Renderer trait · wgpu 后端 · softbuffer 后端 · 动态字形图集 | core · assets | 10 |
 | `assets` | 精灵图集 · 图标条 · 变体命名 · 内嵌字体（含系统字体兜底） | core · display · image | 4 |
-| `app` | 装配层：事件循环 · 命令路由 · HUD · 菜单 · 移动/选中动画 · 角色 · 名字输入 · 特效 · 窗口几何 | 全部 | 36 |
+| `app` | 装配层：事件循环 · 命令路由 · HUD · 菜单 · 移动/选中动画 · 角色 · 名字输入 · 特效 · 窗口几何 | 全部 | 67 |
 | `tools` | `rowline-replay` · `rowline-layout-check` · `rowline-dpi-probe` · `rowline-import` · `rowline-shot` | core · display · storage · app · render | — |
 
 ### 1.4 视觉与资产
@@ -91,6 +91,7 @@
 | **姓名输入**：默认名全选、首次退格清空/输入替换、插入光标、IME 组合替换 | ✅ | `app/src/game.rs` |
 | **角色与台阶**：国王戴冠持杖，挑战者不戴冠；渐变光影、金属栏杆与地面反光 | ✅ | `app/src/game.rs::one_figure` |
 | **无路可走判定** | ✅ | `core::rules::has_legal_move()` |
+| **结束流程统一与自动新局**：未进榜确认、进榜确认 → 结束总榜确认/关闭均自动新局；记录分与比例尺分离；IME 组合守卫、模态隔离、存档清洗与自动保存 | ✅ | `app::game::{Overlay, start_new_game, load_save}` |
 
 ### 1.5 工程化
 
